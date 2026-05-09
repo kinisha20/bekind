@@ -1,0 +1,88 @@
+services:
+  # ── FastAPI backend ────────────────────────────────────────────────────────
+  - type: web
+    name: bekind-api
+    runtime: python
+    region: singapore          # closest to Delhi NCR
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:api --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bekind-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bekind-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "15"
+      - key: REFRESH_TOKEN_EXPIRE_DAYS
+        value: "30"
+      - key: OTP_TTL_SECONDS
+        value: "60"
+      - key: OTP_LOCKOUT_AFTER
+        value: "3"
+      - key: OTP_LOCKOUT_SECONDS
+        value: "600"
+      - key: OTP_DELIVERY_MODE
+        value: console          # change to twilio once you have credentials
+      - key: ELASTICSEARCH_URL
+        value: ""               # leave blank; search falls back to DB
+      - key: TWILIO_ENABLED
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: CORS_ORIGINS
+        value: "*"              # tighten after frontend URL is known
+
+  # ── Celery worker ─────────────────────────────────────────────────────────
+  - type: worker
+    name: bekind-celery
+    runtime: python
+    region: singapore
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A app.core.celery_app:celery_app worker --loglevel=INFO --concurrency=2
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bekind-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: bekind-redis
+          property: connectionString
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: bekind-api
+          envVarKey: JWT_SECRET
+      - key: JWT_REFRESH_SECRET
+        fromService:
+          type: web
+          name: bekind-api
+          envVarKey: JWT_REFRESH_SECRET
+      - key: OTP_DELIVERY_MODE
+        value: console
+      - key: TWILIO_ENABLED
+        value: "false"
+
+databases:
+  - name: bekind-db
+    databaseName: bekind
+    user: bekind
+    plan: free
+
+# Redis is added as a service in Render dashboard separately (type: Redis)
+# Name it bekind-redis and it will be auto-linked above

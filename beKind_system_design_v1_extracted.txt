@@ -1,0 +1,1062 @@
+BeKind
+Healthcare Transparency Platform
+System Design Document
+API-First Architecture  |  Module-Level Design  |  v1.0
+Delhi NCR Region  |  Confidential
+Table of Contents
+1. Document Purpose & Scope
+This document is the authoritative system design specification for BeKind, a healthcare price-transparency and appointment-booking SaaS platform targeting the Delhi NCR region. It is structured for API-first development, meaning every product capability is defined first as an API contract before any frontend or backend code is written.
+This document covers:
+Module-by-module design: purpose, responsibilities, data owned, and API surface for each of the 8 core modules.
+API contract tables: every endpoint with method, path, auth requirement, request inputs, and response shape.
+Data model: entity definitions, key relationships, and field-level constraints.
+Cross-cutting concerns: authentication & authorization model, caching strategy, error handling standards, and compliance obligations.
+Integration surface: all third-party systems and how each module interacts with them.
+Non-functional requirements: latency SLOs, availability targets, and scalability constraints.
+Audience: Backend engineers, frontend engineers, QA, and technical product managers. Code implementations are out of scope for this document.
+2. Problem Space & Product Goals
+2.1 Core Problems Being Solved
+2.2 Product Goals (Prioritized)
+3. System Architecture Overview
+3.1 Architecture Style
+BeKind uses a Modular Monolith for the initial deployment, designed with clear internal module boundaries so it can be extracted into microservices as load demands. This avoids premature complexity while maintaining clean separation of concerns.
+3.2 Technology Choices
+3.3 Module Map
+The system is decomposed into 8 modules. Each module owns its domain data, exposes a defined API surface, and has no direct database access to another module's tables.
+4. Core Data Model
+4.1 Entity Relationship Summary
+The following entities form the backbone of the BeKind data model. Each entity is owned by exactly one module.
+4.2 Critical Design Decisions
+Append-only price_history: Every price update writes a new row rather than updating in place. This enables trend charts and builds a competitive data moat over time.
+Booking-gated reviews: The booking_id FK on reviews enforces that only users with a confirmed or completed booking can submit a review for that hospital. This is enforced at the API layer, not just the UI.
+Distributed slot locking: The slots table records status, but the atomic reservation is enforced via a Redis distributed lock keyed on slot_id to prevent race conditions across concurrent API requests.
+Separate hospital_admins entity: Hospital staff do not use the main users role field; they are cross-referenced via hospital_admins, allowing a single user to manage multiple hospitals if needed.
+Geo stored as lat/lng floats in Postgres + indexed in Elasticsearch: Postgres is the source of truth; Elasticsearch is the query engine for geo-distance searches.
+5. Module Design Specifications
+M1 — Identity & Auth
+Purpose
+Own the full user identity lifecycle: registration, OTP-based login, JWT issuance and refresh, and role-based access control (RBAC). No other module authenticates users; all auth flows pass through M1.
+Roles & Permissions
+API Contracts — M1
+Business Rules
+OTP is 6 digits, valid for 60 seconds, maximum 3 attempts before a 10-minute lockout. Lockout state stored in Redis keyed by phone number.
+JWTs are short-lived: access_token = 15 minutes, refresh_token = 30 days. Refresh tokens are stored in a Supabase table and invalidated on logout.
+Role elevation (patient → hospital_admin) requires an active invite link. Invite links are single-use and expire in 48 hours.
+Account deletion via DELETE /users/me triggers an async Celery job that anonymizes personal data in bookings and reviews (DPDP compliance), but preserves statistical aggregates.
+DPDP Act obligation: The platform must provide a data export endpoint (GET /v1/users/me/export) within Phase 2 that returns all data held about the authenticated user in JSON format.
+M2 — Hospital Registry
+Purpose
+Own hospital entity data: onboarding, profile management, geo-coordinates, verification status, and the hospital admin invite system. This module is the source of truth for all hospital metadata consumed by every other module.
+Hospital Verification States
+API Contracts — M2
+Business Rules
+Slug generation: derived from hospital name, de-duped with a numeric suffix if collision exists. Immutable once created to preserve SEO URLs.
+Lat/lng are required at creation and are used to seed the Elasticsearch geo_point index. Any update to address fields triggers a re-geocoding job via the Google Geocoding API.
+Hospital self-registration (M2 Phase 2): hospitals can submit a registration form which lands in pending_review state. An email is sent to ops team to review within 2 business days.
+A hospital must be in verified state before its slots or prices are visible in search or on any public-facing page.
+M3 — Service & Pricing Catalog
+Purpose
+Own the master list of medical services (MRI, CT Scan, Blood Test, etc.) and the per-hospital pricing for each service. This module is the most commercially differentiating part of BeKind — the price history it accumulates is the primary competitive moat.
+Service Categories
+API Contracts — M3
+Business Rules
+Every PUT to the pricing endpoint appends a new row to price_history before updating hospital_services. This is enforced in the service layer, not via a trigger, so it is auditable.
+Price freshness: hospital_services.last_verified_at is updated on every PUT. If last_verified_at is older than 30 days, the price is displayed to users with an 'Unverified — may be outdated' badge.
+Price flag threshold: if 3 distinct users flag the same hospital-service price pair within 7 days, the record is automatically marked unverified and a task is added to the admin review queue.
+Price alert evaluation: a Celery beat task runs every 15 minutes and compares current hospital_services prices against active price_alerts. Matching alerts trigger a Celery notification task.
+GET /v1/pricing/compare is the most performance-sensitive endpoint. It must complete in under 500ms. Results are cached in Redis with a 15-minute TTL, keyed by (service_id, lat_grid, lng_grid, radius_km).
+Price data contributed by hospitals is treated as factual. BeKind does not guarantee prices and includes a disclaimer on all price-facing UI. This is a legal requirement.
+M4 — Search & Discovery
+Purpose
+Provide fast, accurate, and filterable search across hospitals, doctors, and services. This module coordinates between Elasticsearch (for query execution) and PostgreSQL (for authoritative data). It has no write path to any primary table — it is a read module.
+Search Index Design
+API Contracts — M4
+Ranking Algorithm
+Search results from GET /v1/search are ranked using a composite score calculated in Elasticsearch at query time:
+Business Rules
+Only hospitals with is_verified = true and is_active = true appear in any search result.
+Autocomplete is served from a separate lightweight Elasticsearch query with completion suggester — it must respond in under 100ms.
+Search results are NOT cached at the module level (user location varies too much). Individual component data (hospital objects, pricing) is cached upstream in M2/M3.
+Elasticsearch indices are synced asynchronously. The maximum acceptable sync lag between a Postgres write and Elasticsearch index update is 30 seconds.
+M5 — Doctor & Availability
+Purpose
+Own doctor profiles, their specializations and qualifications, and the slot availability system. This module generates and manages the time slots that the Booking Engine (M6) reserves. It is the only module that writes to the slots table.
+Slot Lifecycle
+API Contracts — M5
+Business Rules
+Slot generation: POST /doctors/{id}/slots/generate creates slots in bulk based on a recurring schedule. It will not overwrite existing booked slots — only creates slots in available status for time blocks with no existing slot.
+available_today flag on doctors: a nightly Celery job at 00:05 IST checks if each doctor has at least one available slot for the current day and sets the available_today boolean accordingly. This flag powers the 'Available Today' filter in M4.
+Slot duration: minimum 15 minutes, maximum 120 minutes. The hospital admin configures this per doctor per schedule.
+Past slot cleanup: a nightly Celery job marks all slots with end_time < now() and status = available as expired.
+M6 — Booking Engine
+Purpose
+Own the complete booking lifecycle: atomic slot reservation, booking confirmation, cancellation, rescheduling, and no-show handling. This is the highest-criticality module — double-booking or failed confirmations directly damage user trust.
+Booking Lifecycle
+API Contracts — M6
+Atomic Reservation Protocol
+The reservation flow is the most critical operation in BeKind. It must prevent double-booking under concurrent load. The sequence is:
+Business Rules
+Cancellation window: patients can cancel up to 2 hours before the appointment start_time. After that window, cancellations are only allowed via hospital admin.
+Reschedule: not supported in v1. Patients must cancel and rebook. This simplifies the slot state machine significantly.
+A patient cannot have more than 3 pending bookings simultaneously. This prevents slot hoarding.
+M7 — Reviews & Ratings
+Purpose
+Own the review submission flow, rating aggregation, and moderation pipeline. Reviews in BeKind are trust-anchored: only users with a completed or confirmed booking for a hospital can submit a review for that hospital.
+Review States
+API Contracts — M7
+Rating Aggregation
+Hospital overall_rating and total_reviews on the hospitals table are denormalized for query performance. They are recomputed by a Celery task triggered on every review publish or rejection event. The formula:
+overall_rating = weighted average of all published review ratings, rounded to 1 decimal place.
+total_reviews = count of reviews with moderation_status = published.
+Minimum 5 published reviews required before an overall_rating is displayed. Below that threshold, a 'New — not enough reviews' label is shown.
+Automated moderation (Phase 1): reviews containing a profanity list match are auto-rejected. All others enter pending_moderation for manual ops review within 24 hours.
+M8 — Emergency Finder
+Purpose
+Provide the fastest possible path from a user's current GPS location to nearby emergency-capable hospitals. This module is designed for extreme stress conditions: the UI must be operable with one hand, results must load in under 3 seconds on a 4G connection, and no login is required.
+Emergency Hospital Ranking
+Results from the emergency finder are ranked differently from general search. The weighting is:
+API Contracts — M8
+Business Rules
+No authentication is required for any GET endpoint in M8. Emergency access is intentionally barrier-free.
+Results are cached in Redis with a 30-second TTL keyed by (lat_grid_1km, lng_grid_1km, radius_km). Coarser cache key than general search to balance freshness with performance.
+The route_url field is a pre-built Google Maps directions deep link (not a live directions API call) to avoid latency. Format: https://maps.google.com/?daddr={lat},{lng}&dirflg=d
+er_wait_time_mins is optional and self-reported by hospital admins. If not updated within 4 hours, it is displayed as 'Wait time unavailable.'
+Maximum radius is capped at 20km regardless of query parameter to prevent abuse and keep results meaningful.
+6. Cross-Cutting Concerns
+6.1 API Standards
+6.2 Caching Strategy
+6.3 Error Handling Standards
+6.4 Compliance & Privacy (DPDP Act 2023)
+Consent: At signup, users explicitly consent to data collection for booking and communications. Consent log is stored with timestamp and version.
+Right to access: GET /v1/users/me/export returns all data held about the user in JSON within 72 hours (async job).
+Right to erasure: DELETE /v1/users/me anonymizes PII (name, phone, email) in all records. Booking metadata is retained for audit purposes with user_id replaced by a hash.
+Data minimization: BeKind stores no medical records, diagnoses, or prescription data. Only booking metadata is stored.
+Audit log: All writes to hospitals, pricing, bookings, and reviews are logged to an append-only audit_log table with actor_id, action, resource_id, and timestamp.
+7. Background Jobs (Celery Tasks)
+8. Third-Party Integration Surface
+9. Non-Functional Requirements
+9.1 Latency SLOs (p99 at 100 concurrent users)
+9.2 Availability Targets
+9.3 Scalability Constraints & Design Limits
+The system is designed to handle 10,000 registered hospitals, 100,000 doctors, and 1,000,000 registered users at initial Elasticsearch and Postgres sizing.
+Booking throughput: the Redis-based slot locking mechanism supports up to 500 concurrent booking attempts per second without contention at this stage.
+Search index: Elasticsearch single-node is sufficient up to ~50,000 hospital documents. Add a replica node when hospital count exceeds 20,000.
+Postgres: vertical scaling (increase instance size) is the first lever. Read replicas are added when read load exceeds 70% of primary capacity. Partitioning of price_history by month is planned for Phase 2 when rows exceed 10 million.
+10. Development Phases & Module Sequencing
+API-first development means each module's OpenAPI spec is written and reviewed before implementation begins. The sequence below is ordered by dependency and value delivery.
+API-first checkpoint: before any implementation sprint begins, the OpenAPI spec for that module must be reviewed and approved by at least one frontend engineer and one backend engineer. This is a hard gate.
+11. Open Questions & Decisions Pending
+BeKind System Design Document  |  v1.0  |  Confidential  |  For internal engineering use only
+#
+Problem
+User Impact
+BeKind's Solution
+P1
+No centralized price transparency for medical services across hospitals
+Patients call 5+ hospitals to compare MRI/CT/blood test costs
+Real-time price comparison engine across all registered hospitals
+P2
+Service discovery is fragmented and unreliable
+Patients cannot find hospitals with specific specialists or services nearby
+Indexed, geo-aware search with service and specialty filters
+P3
+Booking is multi-step, phone-dependent, and unconfirmed
+Users book via calls; no digital confirmation or slot guarantees
+Atomic slot reservation with digital confirmation via SMS/push
+P4
+Emergency situations cause decision fatigue
+No fast way to identify nearest ER or high-quality hospital under stress
+Dedicated emergency mode with sub-3-second proximity results
+Priority
+Goal
+Success Metric
+P0
+Price transparency across services and hospitals
+Users can compare prices for any service across 3+ hospitals in <2 seconds
+P0
+Reliable slot booking with zero double-booking
+Zero double-booking incidents; booking confirmation in <5 seconds
+P1
+Geo-aware search for hospitals and doctors
+Search with location filter returns results in <500ms
+P1
+Emergency proximity finder
+Emergency results rendered in <3 seconds including geolocation
+P2
+Verified reviews tied to completed bookings
+Review system trust score; only verified bookers can submit
+P2
+Price history and trend tracking
+Price trend available for any service-hospital pair after 30 days of data
+Layer
+Technology
+Rationale
+API Framework
+FastAPI (Python)
+Async-native, automatic OpenAPI spec generation, Pydantic validation — critical for API-first contracts
+Frontend
+Next.js 14 App Router
+Server-side rendering for hospital SEO pages, ISR for price data, React Server Components for performance
+Primary Database
+PostgreSQL via Supabase
+Relational integrity for transactional data (bookings, slots), Row-Level Security built-in for DPDP compliance
+Search Engine
+Elasticsearch
+Fuzzy text search, geo-distance queries, nested price filter queries — cannot be replicated in Postgres at scale
+Cache
+Redis (Upstash)
+API response caching, distributed locks for slot reservation, session state
+Task Queue
+Celery + Redis
+Async notification dispatch, price verification jobs, booking confirmation pipeline
+Auth
+Supabase Auth + JWT
+SMS OTP (primary for India), social login, role-based access control
+File Storage
+Cloudflare R2
+Hospital images, doctor credentials, cost-effective egress
+Maps & Geo
+Google Maps Platform
+Places API for hospital enrichment, Distance Matrix for routing in emergency mode
+Notifications
+Twilio SMS + Firebase FCM
+SMS is critical in India; push for app users
+Module ID
+Module Name
+Core Responsibility
+M1
+Identity & Auth
+User registration, OTP authentication, JWT issuance, role management
+M2
+Hospital Registry
+Hospital onboarding, profile management, verification status, geo data
+M3
+Service & Pricing Catalog
+Master service list, per-hospital pricing, price history, price alerts
+M4
+Search & Discovery
+Full-text search, geo-filtered queries, ranking, Elasticsearch sync
+M5
+Doctor & Availability
+Doctor profiles, specialty, slot generation, availability calendar
+M6
+Booking Engine
+Slot reservation (atomic), booking lifecycle, cancellation, refunds
+M7
+Reviews & Ratings
+Verified review submission, rating aggregation, moderation queue
+M8
+Emergency Finder
+Real-time geo proximity, ER availability status, emergency contact routing
+Entity
+Owned By
+Key Fields
+Key Relationships
+users
+M1
+id, phone, email, name, role, supabase_uid, created_at
+→ bookings, reviews
+hospitals
+M2
+id, slug, name, lat, lng, area, city, is_verified, is_active, emergency_available, overall_rating, total_reviews
+→ hospital_services, doctors, slots, reviews
+services
+M3
+id, slug, name, category (lab/imaging/procedure/consultation), description, icon_url
+→ hospital_services
+hospital_services
+M3
+id, hospital_id, service_id, price_min, price_max, currency, wait_time_mins, availability, last_verified_at
+← hospitals, ← services
+price_history
+M3
+id, hospital_id, service_id, price_min, price_max, recorded_at
+← hospitals, ← services (append-only)
+price_alerts
+M3
+id, user_id, hospital_id, service_id, threshold_price, is_active, triggered_at
+← users, ← hospital_services
+doctors
+M5
+id, hospital_id, name, specialization, qualification, experience_years, consultation_fee, rating, available_today
+← hospitals, → slots
+slots
+M5
+id, doctor_id, hospital_id, date, start_time, end_time, status (available/booked/blocked), slot_type (consultation/procedure)
+← doctors, ← hospitals
+bookings
+M6
+id, user_id, slot_id, hospital_id, service_id, status (pending/confirmed/cancelled/completed/no_show), payment_status, amount_paid, booked_at, updated_at
+← users, ← slots, ← hospitals, → reviews
+reviews
+M7
+id, user_id, hospital_id, booking_id, rating (1-5), title, body, is_verified_booking, moderation_status, created_at
+← users, ← hospitals, ← bookings
+hospital_admins
+M2
+id, user_id, hospital_id, role (owner/staff), invited_by, accepted_at
+← users, ← hospitals
+Role
+Who
+Permissions
+patient
+End users (default on signup)
+Book appointments, submit reviews for their bookings, manage own profile, set price alerts
+hospital_admin
+Hospital staff added via invite
+Manage their hospital's profile, update prices and slot availability, view bookings for their hospital
+super_admin
+Internal BeKind operators
+Full access: verify hospitals, moderate reviews, manage master service catalog, view all data
+Method
+Path
+Auth
+Request Inputs
+Response
+POST
+/v1/auth/otp/send
+None
+Body: { phone: string }
+{ success: bool, expires_in: 60 }
+POST
+/v1/auth/otp/verify
+None
+Body: { phone, otp: string }
+{ access_token, refresh_token, user: { id, phone, role } }
+POST
+/v1/auth/refresh
+Refresh JWT
+Body: { refresh_token }
+{ access_token, refresh_token }
+POST
+/v1/auth/logout
+Bearer JWT
+Body: { refresh_token }
+{ success: true }
+GET
+/v1/users/me
+Bearer JWT
+—
+{ id, phone, email, name, role, created_at }
+PATCH
+/v1/users/me
+Bearer JWT
+Body: { name?, email? }
+Updated user object
+DELETE
+/v1/users/me
+Bearer JWT
+—
+204 No Content (DPDP right-to-delete)
+POST
+/v1/admin/hospitals/{id}/invite
+super_admin JWT
+Body: { email, role: hospital_admin }
+{ invite_id, expires_at }
+State
+Meaning
+Who Sets It
+Display to Users
+unverified
+Hospital submitted via self-registration; not yet reviewed
+System (on creation)
+Not shown in public search
+pending_review
+Under manual review by BeKind ops team
+super_admin action
+Not shown in public search
+verified
+Ops team confirmed physical existence and basic information
+super_admin action
+Shown with verification badge
+suspended
+Temporarily removed; e.g. multiple fraudulent price reports
+super_admin action
+Hidden from all results
+Method
+Path
+Auth
+Request Inputs
+Response
+GET
+/v1/hospitals
+None
+Query: area?, city?, verified_only=true, page, limit
+Paginated list of hospital summaries
+GET
+/v1/hospitals/{slug}
+None
+—
+Full hospital object with services, ratings, address
+POST
+/v1/hospitals
+super_admin JWT
+Body: { name, address, lat, lng, area, city, phone, emergency_available }
+Created hospital object with id and slug
+PATCH
+/v1/hospitals/{id}
+hospital_admin or super_admin JWT
+Body: Partial hospital fields
+Updated hospital object
+PATCH
+/v1/hospitals/{id}/verify
+super_admin JWT
+Body: { status: verified | suspended | pending_review }
+{ id, is_verified, status }
+GET
+/v1/hospitals/{id}/admins
+hospital_admin JWT (own hospital)
+—
+List of { user_id, email, role, accepted_at }
+GET
+/v1/hospitals/{id}/stats
+hospital_admin JWT
+Query: from_date, to_date
+{ total_bookings, avg_rating, profile_views }
+Category
+Examples
+imaging
+MRI, CT Scan, X-Ray, Ultrasound, PET Scan, Mammography
+lab
+Complete Blood Count, Lipid Panel, HbA1c, Thyroid Panel, COVID-19 PCR, Vitamin D
+procedure
+Endoscopy, Colonoscopy, Biopsy, ECG, Echocardiogram
+consultation
+General Physician, Cardiologist, Neurologist, Orthopedist, Gynecologist
+emergency
+Emergency Room Visit, Ambulance (tie-in), ICU Day Rate (informational)
+Method
+Path
+Auth
+Request Inputs
+Response
+GET
+/v1/services
+None
+Query: category?, search?
+List of { id, slug, name, category, icon_url }
+POST
+/v1/services
+super_admin JWT
+Body: { name, slug, category, description, icon_url? }
+Created service object
+GET
+/v1/hospitals/{id}/pricing
+None
+—
+List of { service_id, service_name, price_min, price_max, currency, last_verified_at }
+PUT
+/v1/hospitals/{id}/pricing/{service_id}
+hospital_admin JWT
+Body: { price_min, price_max, availability: boolean, wait_time_mins? }
+Updated hospital_service record; triggers price_history write
+GET
+/v1/pricing/compare
+None
+Query: service_id (required), lat, lng, radius_km=10, max_price?
+List of { hospital_id, hospital_name, price_min, price_max, distance_km } sorted by price_min ASC
+GET
+/v1/hospitals/{id}/pricing/{service_id}/history
+None
+Query: from_date, to_date
+List of { price_min, price_max, recorded_at } for trend chart
+POST
+/v1/pricing/alerts
+patient JWT
+Body: { hospital_id?, service_id, threshold_price, notify_via: [sms, push] }
+Created price_alert object
+GET
+/v1/pricing/alerts
+patient JWT
+—
+List of user's active price alerts
+DELETE
+/v1/pricing/alerts/{id}
+patient JWT
+—
+204 No Content
+POST
+/v1/pricing/{hospital_id}/{service_id}/flag
+patient JWT
+Body: { reason: price_wrong | service_unavailable | other, notes? }
+{ flag_id, message: 'Under review' }
+Index
+Contents
+Sync Trigger
+hospitals_index
+id, name, slug, lat/lng geo_point, area, city, rating, total_reviews, is_verified, services[] (nested: service_id, name, price_min, price_max), specializations[]
+Hospital created/updated in M2; price updated in M3
+doctors_index
+id, name, specialization, hospital_id, hospital_name, hospital_lat/lng, rating, consultation_fee, available_today, qualification
+Doctor created/updated in M5; available_today refreshed nightly
+Method
+Path
+Auth
+Request Inputs
+Response
+GET
+/v1/search
+None
+Query: q (text), lat, lng, type (hospital|doctor|service), service_slug?, specialty?, min_rating?, max_price?, available_today?, radius_km=10, sort (relevance|distance|price|rating), page, limit
+{ results: [...], total, facets: { services[], areas[], price_ranges[] } }
+GET
+/v1/search/autocomplete
+None
+Query: q (min 2 chars), limit=5
+{ suggestions: [{ type, label, slug, hospital_name? }] }
+GET
+/v1/search/nearby
+None
+Query: lat, lng, radius_km=5, verified_only=true
+List of nearby hospitals with distance_km
+GET
+/v1/search/filters
+None
+Query: city
+{ specializations[], areas[], service_categories[] } — for populating filter UI
+Signal
+Weight
+Notes
+Text relevance score (BM25)
+40%
+Elasticsearch native relevance on name, services, specialization fields
+Rating (normalized 1–5)
+30%
+Scaled to 0–1; hospitals below 10 reviews are penalized
+Inverse distance
+20%
+Decays with distance; capped at radius_km boundary
+Verification status
+10%
+Verified hospitals get a +0.1 boost; unverified get -0.2
+Status
+Meaning
+Transitions To
+available
+Open for booking by any patient
+booked (by M6), blocked (by hospital admin)
+booked
+Reserved by a confirmed booking
+available (if booking is cancelled in M6)
+blocked
+Manually closed by hospital admin (e.g. doctor on leave)
+available (on unblock)
+expired
+Past its end_time without being booked; set by nightly cleanup job
+Terminal — no transitions
+Method
+Path
+Auth
+Request Inputs
+Response
+GET
+/v1/hospitals/{id}/doctors
+None
+Query: specialty?, available_today?, page, limit
+List of doctor summaries with rating and consultation_fee
+GET
+/v1/doctors/{id}
+None
+—
+Full doctor profile with qualification, hospital info
+GET
+/v1/doctors/{id}/slots
+None
+Query: date (required, YYYY-MM-DD), slot_type?
+List of { slot_id, start_time, end_time, status } for that date
+GET
+/v1/hospitals/{id}/slots
+None
+Query: service_id?, date, slot_type
+All available slots at hospital for a given service/date
+POST
+/v1/doctors
+hospital_admin JWT
+Body: { name, specialization, qualification, experience_years, consultation_fee, hospital_id }
+Created doctor object
+PATCH
+/v1/doctors/{id}
+hospital_admin JWT (own hospital)
+Body: Partial doctor fields
+Updated doctor object
+POST
+/v1/doctors/{id}/slots/generate
+hospital_admin JWT
+Body: { from_date, to_date, working_days[], start_time, end_time, slot_duration_mins, slot_type }
+{ generated_count, from_date, to_date }
+PATCH
+/v1/slots/{id}/block
+hospital_admin JWT
+Body: { reason? }
+{ slot_id, status: blocked }
+PATCH
+/v1/slots/{id}/unblock
+hospital_admin JWT
+—
+{ slot_id, status: available }
+Status
+Meaning
+Triggered By
+pending
+Slot locked in Redis; booking row created; awaiting confirmation dispatch
+Patient submits booking request
+confirmed
+SMS + push confirmation sent; slot.status set to booked in Postgres
+Notification dispatch succeeds
+cancelled_by_patient
+Patient cancelled before appointment; slot freed
+Patient calls DELETE /bookings/{id}
+cancelled_by_hospital
+Hospital cancelled (e.g. doctor unavailable); slot freed; patient notified
+Hospital admin calls PATCH /bookings/{id}/cancel
+completed
+Appointment time has passed; patient did not cancel
+Nightly job marks confirmed bookings with appointment_date < today
+no_show
+Patient marked absent by hospital staff
+Hospital admin calls PATCH /bookings/{id}/no_show
+Method
+Path
+Auth
+Request Inputs
+Response
+POST
+/v1/bookings
+patient JWT
+Body: { slot_id, hospital_id, service_id?, notes? }
+{ booking_id, status: pending, slot: { date, start_time, end_time }, confirmation_eta_secs: 5 }
+GET
+/v1/bookings/me
+patient JWT
+Query: status?, from_date?, to_date?, page, limit
+Paginated list of patient's bookings with hospital and slot details
+GET
+/v1/bookings/{id}
+patient JWT (own) or hospital_admin JWT
+—
+Full booking object
+DELETE
+/v1/bookings/{id}
+patient JWT
+—
+{ booking_id, status: cancelled_by_patient, slot_freed: true }
+GET
+/v1/hospitals/{id}/bookings
+hospital_admin JWT
+Query: date, status?, page, limit
+Paginated list of bookings at the hospital for a given day
+PATCH
+/v1/bookings/{id}/cancel
+hospital_admin JWT
+Body: { reason, notify_patient: true }
+{ booking_id, status: cancelled_by_hospital }
+PATCH
+/v1/bookings/{id}/no_show
+hospital_admin JWT
+—
+{ booking_id, status: no_show }
+PATCH
+/v1/bookings/{id}/complete
+hospital_admin JWT or system job
+—
+{ booking_id, status: completed }
+Step
+Action
+Failure Handling
+1
+Receive POST /v1/bookings request with slot_id
+—
+2
+Acquire Redis distributed lock on key slot_lock:{slot_id} with 30-second TTL
+If lock not acquired within 2 seconds: return 409 Conflict 'Slot temporarily unavailable, please retry'
+3
+Read slot from Postgres: confirm status = available
+If status != available: release lock, return 409 Conflict 'Slot already booked'
+4
+Begin Postgres transaction: create booking row (status=pending), update slot status to booked
+If transaction fails: release lock, return 500
+5
+Commit transaction
+If commit fails: release lock, return 500
+6
+Release Redis lock
+—
+7
+Enqueue async Celery task: send SMS + push confirmation, update booking status to confirmed
+If notification fails after 3 retries: booking stays pending; manual ops review; user is NOT left unnotified indefinitely
+8
+Return 201 Created with booking_id and pending status
+—
+State
+Meaning
+pending_moderation
+Submitted; not yet visible to public; awaiting automated + manual check
+published
+Passed moderation; visible on hospital profile; counted in rating aggregation
+rejected
+Failed moderation (spam, abusive, or unverifiable); not visible; user notified
+flagged
+Published but received 3+ user flags; temporarily hidden; added to manual review queue
+Method
+Path
+Auth
+Request Inputs
+Response
+POST
+/v1/reviews
+patient JWT
+Body: { hospital_id, booking_id, rating (1–5), title (max 80 chars), body (max 500 chars) }
+{ review_id, status: pending_moderation, visible_after: '24–48 hours' }
+GET
+/v1/hospitals/{id}/reviews
+None
+Query: sort (recent|highest|lowest), page, limit
+Paginated list of published reviews with reviewer first name + last initial
+GET
+/v1/reviews/me
+patient JWT
+Query: page, limit
+Patient's own reviews with moderation_status
+POST
+/v1/reviews/{id}/flag
+patient JWT
+Body: { reason: spam | offensive | inaccurate }
+{ flag_id, message: 'Thank you, under review' }
+GET
+/v1/admin/reviews/queue
+super_admin JWT
+Query: status=flagged|pending_moderation, page, limit
+Moderation queue with review details
+PATCH
+/v1/admin/reviews/{id}/moderate
+super_admin JWT
+Body: { action: publish | reject, reason? }
+Updated review object with new moderation_status
+Signal
+Weight
+Notes
+Distance (km)
+60%
+Strongly favors proximity; 0–2km scores full points, decays linearly to 10km
+Rating (1–5)
+25%
+Quality signal; hospitals below 3.0 are shown with a warning label
+Emergency availability confirmed
+15%
+Hospitals with emergency_available = true get full points; others score 0 on this signal
+Method
+Path
+Auth
+Request Inputs
+Response
+GET
+/v1/emergency/nearby
+None (no auth required)
+Query: lat (required), lng (required), radius_km=5 (max 20)
+{ hospitals: [{ id, name, address, lat, lng, distance_km, overall_rating, emergency_phone, emergency_available, route_url }], generated_at }
+PATCH
+/v1/hospitals/{id}/emergency-status
+hospital_admin JWT
+Body: { emergency_available: boolean, er_wait_time_mins? }
+{ hospital_id, emergency_available, updated_at }
+GET
+/v1/emergency/hospitals/{id}
+None
+—
+Single hospital emergency card: name, address, phone, emergency_available, er_wait_time_mins, directions_url (Google Maps deep link)
+Concern
+Standard
+Base URL
+https://api.bekind.in/v1 — all endpoints are versioned under /v1
+Authentication
+Bearer JWT in Authorization header for protected endpoints. No API key auth for end-user flows.
+Content Type
+application/json for all request and response bodies.
+Pagination
+All list endpoints use cursor-based pagination: { data: [], next_cursor, has_more }. Page size default 20, max 100.
+Error Format
+{ error: { code: string, message: string, field?: string, request_id: string } }. HTTP status codes are semantic.
+Idempotency
+POST /v1/bookings accepts an Idempotency-Key header (UUID). Same key within 24h returns the original response without re-executing.
+Rate Limiting
+100 requests/minute per IP for public endpoints. 300/minute for authenticated users. 429 Too Many Requests with Retry-After header.
+Timestamps
+All timestamps in ISO 8601 UTC format: 2025-06-15T10:30:00Z.
+Field Naming
+snake_case for all JSON fields, matching Postgres column names.
+OpenAPI Spec
+FastAPI auto-generates OpenAPI 3.1 spec at GET /openapi.json. This is the contract used by frontend developers.
+Data
+Cache Location
+TTL
+Invalidation Trigger
+Hospital profile (public fields)
+Redis
+1 hour
+PATCH /hospitals/{id}
+Price comparison results
+Redis
+15 minutes
+PUT /hospitals/{id}/pricing/{service_id}
+Search results (same query+geo grid)
+Redis
+60 seconds
+Not invalidated; natural expiry only
+Emergency nearby results
+Redis
+30 seconds
+Natural expiry only
+Service catalog
+Redis
+24 hours
+POST or PATCH /services
+User profile
+Redis
+15 minutes
+PATCH /users/me or logout
+Slot availability
+No cache
+—
+Always read from Postgres; consistency is critical
+OTP lockout state
+Redis
+10 minutes
+Cleared on successful OTP verify
+HTTP Status
+When Used
+Example
+400 Bad Request
+Validation failure on request inputs
+Missing required field, invalid date format
+401 Unauthorized
+Missing or expired JWT
+No Authorization header, token expired
+403 Forbidden
+Valid JWT but insufficient role
+Patient trying to access hospital admin endpoint
+404 Not Found
+Resource does not exist
+Hospital slug not found
+409 Conflict
+State conflict prevents operation
+Slot already booked, duplicate booking attempt
+422 Unprocessable
+Business rule violation (not a validation error)
+Cancellation outside allowed window
+429 Too Many Requests
+Rate limit exceeded
+Includes Retry-After: 30 header
+500 Internal Server Error
+Unexpected server failure
+Logged with request_id for ops tracing
+Job Name
+Trigger
+Schedule / Trigger
+Module
+Description
+dispatch_booking_confirmation
+Booking created (pending)
+Async, immediately enqueued
+M6
+Send SMS + push notification; update booking to confirmed
+send_price_alert
+Price updated
+Async, immediately enqueued
+M3
+Evaluate price_alerts for matching threshold; dispatch notifications
+evaluate_all_price_alerts
+Scheduled
+Every 15 minutes
+M3
+Full sweep of price_alerts vs current pricing for any missed triggers
+refresh_doctor_available_today
+Scheduled
+Daily at 00:05 IST
+M5
+Set available_today=true for doctors with ≥1 available slot today
+expire_past_slots
+Scheduled
+Daily at 00:10 IST
+M5
+Mark available slots with end_time < now() as expired
+mark_bookings_completed
+Scheduled
+Daily at 23:00 IST
+M6
+Mark confirmed bookings where appointment_date < today as completed
+flag_stale_prices
+Scheduled
+Weekly, Monday 09:00 IST
+M3
+Find hospital_services with last_verified_at > 30 days; mark unverified; notify hospital admins
+sync_hospital_to_elasticsearch
+Hospital created/updated
+Async, immediately enqueued
+M4
+Upsert hospital document in Elasticsearch index
+sync_doctor_to_elasticsearch
+Doctor created/updated
+Async, immediately enqueued
+M4
+Upsert doctor document in Elasticsearch index
+anonymize_deleted_user
+User deletion request
+Async, immediately enqueued
+M1
+Replace PII with hashed values across bookings, reviews
+System
+Used By
+Interaction Type
+Data Sent
+Failure Handling
+Twilio SMS
+M1 (OTP), M6 (booking confirm), M7 (review approved)
+Outbound API call from Celery worker
+Phone number, message body
+Retry 3x with exponential backoff; log failure; ops alert if >5 failures/min
+Firebase FCM
+M6 (booking confirm, cancel), M3 (price alert)
+Outbound API call from Celery worker
+FCM device token, notification payload
+Retry 2x; graceful degradation (SMS fallback if FCM fails)
+Google Maps Geocoding
+M2 (hospital address → lat/lng)
+Outbound API call on hospital create/update
+Full address string
+Retry 2x; alert ops if geocoding fails; manual lat/lng entry as fallback
+Google Maps Platform
+M8 (route_url generation)
+URL construction only (no API call)
+lat/lng in URL params
+No failure mode; URL is static
+Supabase Auth
+M1 (OTP, JWT)
+SDK call from API server
+Phone number, OTP
+Circuit breaker; if Supabase Auth is down, auth endpoints return 503
+Elasticsearch
+M4 (all search queries), M2/M5 (index writes)
+HTTP client from API server + Celery
+Hospital and doctor documents
+Read fallback to Postgres for critical queries; write failures queued for retry
+Cloudflare R2
+M2 (hospital images), M5 (doctor credentials)
+S3-compatible SDK from API server
+Binary image data
+Retry 3x; return 500 if all fail; do not block hospital creation
+Endpoint / Operation
+Target p99 Latency
+Notes
+GET /v1/search
+< 500ms
+Elasticsearch geo-query + Redis cache check
+GET /v1/pricing/compare
+< 500ms
+Redis cached; 15-min TTL
+GET /v1/emergency/nearby
+< 3,000ms end-to-end (incl. geolocation)
+Browser geolocation + API call + render
+GET /v1/search/autocomplete
+< 100ms
+Elasticsearch completion suggester
+POST /v1/bookings
+< 2,000ms
+Redis lock + Postgres transaction + async notification enqueue
+GET /v1/hospitals/{slug}
+< 200ms
+Redis cached; 1-hour TTL
+Auth OTP flows
+< 1,000ms
+Twilio latency is the dominant factor
+Component
+Target Uptime
+RPO
+RTO
+Booking Engine (M6)
+99.9% (8.7 hrs/yr downtime)
+0 (no booking data loss)
+< 5 minutes
+Search & Discovery (M4)
+99.5%
+N/A (read-only)
+< 15 minutes (Postgres fallback)
+Emergency Finder (M8)
+99.9%
+N/A (read-only)
+< 5 minutes
+Auth (M1)
+99.9%
+N/A
+< 5 minutes
+All other modules
+99.5%
+< 1 hour
+< 30 minutes
+Phase
+Duration
+Modules
+Deliverable
+Phase 0: Foundation
+1 week
+Infra
+Docker Compose local setup, Postgres schema migrations, Elasticsearch index mappings, Redis setup, CI/CD pipeline, OpenAPI spec template
+Phase 1: Identity
+1 week
+M1
+OTP auth, JWT lifecycle, RBAC middleware. All other modules depend on M1 completing first.
+Phase 2: Registry & Catalog
+2 weeks
+M2, M3
+Hospital CRUD, verification flow, service master list, pricing endpoints, price history writes
+Phase 3: Search
+1.5 weeks
+M4
+Elasticsearch indexing, geo-search, autocomplete, filter facets. Requires M2 and M3 data to be seeded.
+Phase 4: Doctors & Slots
+1.5 weeks
+M5
+Doctor profiles, slot generation, slot status management, available_today job
+Phase 5: Booking Engine
+2 weeks
+M6
+Atomic reservation, booking lifecycle, notifications, cancellation rules. Requires M5 slots.
+Phase 6: Reviews
+1 week
+M7
+Review submission, moderation queue, rating aggregation, flag flow
+Phase 7: Emergency
+1 week
+M8
+Emergency proximity endpoint, emergency status updates, response optimization
+Phase 8: Admin Portal
+2 weeks
+M2+M3+M5+M7
+Hospital admin web dashboard: price management, slot scheduling, booking calendar, review responses
+#
+Question
+Owner
+Target Resolution
+OQ1
+Will BeKind process payments in v1, or will booking be confirmation-only (pay at hospital)?
+Product
+Before Phase 5 begins
+OQ2
+Is hospital self-registration supported in v1, or is all onboarding manual by super_admin?
+Product
+Before Phase 2 begins
+OQ3
+What is the target hospital count at launch? This determines Elasticsearch sizing and seeding effort.
+Business
+Before Phase 0 begins
+OQ4
+Should price_alert notifications support WhatsApp via Twilio or Meta BSP, in addition to SMS?
+Product
+Before Phase 5 begins
+OQ5
+Is Hindi-language search (devanagari input → results) required in v1 or deferred?
+Product
+Before Phase 3 begins
+OQ6
+What is the SLA commitment to hospital admins for price flag review resolution?
+Ops
+Before Phase 3 begins
