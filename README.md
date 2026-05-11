@@ -1,45 +1,99 @@
-# BeKind — Healthcare Transparency Platform
+Replace your current **Running Locally** section with the version below. I have structured it to include the backend setup, environment variables, and Docker instructions to ensure the project runs fully on any machine.
 
-> Compare MRI, CT Scan, X-ray prices, book doctor appointments, and access emergency hospital services across Delhi NCR.
+---
 
-## Features
+## Installation and Setup
 
-- **Hospital Finder** — 15 real Delhi NCR hospitals with live open/closed status, filters by service, type, distance, and price
-- **Doctor Profiles** — 10 specialists with full education history, experience, awards, and certifications
-- **Booking Flow** — 3-step appointment wizard with slot selection, patient details, and payment
-- **First-Time Discount** — 15% off popup for new users (code: `FIRSTCARE`)
-- **PDF Downloads** — Branded appointment letter and payment receipt (jsPDF)
-- **Emergency Finder** — High-priority nearest hospitals with national emergency numbers
-- **Auth Guard** — Login/Signup required before accessing protected pages
+### Prerequisites
 
-## Tech Stack
+* Python 3.11+
+* Node.js 18+
+* PostgreSQL (if running without Docker)
 
-| Layer | Technology |
-|---|---|
-| Frontend | Next.js 16, TypeScript, Tailwind CSS v4 |
-| State | Zustand (localStorage persist) |
-| PDF | jsPDF |
-| Icons | Lucide React |
-| Fonts | Playfair Display, DM Sans, JetBrains Mono |
-| Backend | FastAPI, Python 3.11, PostgreSQL |
-| Testing | pytest (627+ tests) |
+### 1. Backend Setup (FastAPI)
 
-## Running Locally
+Navigate to the backend directory and set up the Python environment:
 
 ```bash
-cd frontend
-npm install
-npm run dev
-# → http://localhost:3000
+# Navigate to backend
+cd backend
+
+# Create virtual environment
+python -m venv venv
+
+# Activate virtual environment
+# On Windows: venv\Scripts\activate
+# On macOS/Linux: source venv/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Start the FastAPI server
+uvicorn main:app --reload
+# → http://localhost:8000
+
 ```
 
-## Design System
+### 2. Frontend Setup (Next.js)
 
-- Primary: `#1B4332` (Dark Forest Green)
-- Accent: `#52B788`
-- Background: `#F0FFF4`
-- Logo: `beKind` — Playfair Display bold with leaf replacing the i-tittle
+Open a new terminal and set up the React interface:
 
-## License
+```bash
+# Navigate to frontend
+cd frontend
 
-© 2026 BeKind Healthcare. All rights reserved.
+# Install dependencies
+npm install
+
+# Start the development server
+npm run dev
+# → http://localhost:3000
+
+```
+
+### 3. Environment Variables
+
+To ensure the frontend communicates with the backend and database, create a `.env` file in both the `frontend` and `backend` directories.
+
+**Frontend (.env.local):**
+
+```text
+NEXT_PUBLIC_API_URL=http://localhost:8000
+
+```
+
+**Backend (.env):**
+
+```text
+DATABASE_URL=postgresql://user:password@localhost:5432/bekind_db
+SECRET_KEY=your_secret_key_here
+
+```
+
+---
+
+## Quick Start with Docker
+
+If you have Docker installed, you can launch the entire stack (Frontend, Backend, and PostgreSQL) with a single command from the root directory:
+
+```bash
+docker-compose up --build
+
+```
+
+This will automatically configure the networking between services and initialize the database.
+
+---
+
+## Deployment Configuration
+
+The repository includes a `render.yaml` blueprint for automated deployment on Render.
+
+* **Backend:** Deploys as a Web Service using Python 3.11.
+* **Database:** Managed PostgreSQL instance.
+* **Frontend:** Optimized for Vercel or Render Static Sites.
+
+Ensure that `ALLOWED_ORIGINS` in your FastAPI `CORSMiddleware` is updated with your production domain to prevent CORS errors.
+
+---
+
